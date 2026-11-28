@@ -22,6 +22,20 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Type
 
+# ── kafka-python 2.0.2 compatibility patch for Python 3.12 ───────────────────
+import sys as _sys, importlib as _importlib, os as _os
+_pkgs_dir = _os.path.join(_os.path.dirname(__file__), "..", "..", ".pkgs")
+if _os.path.isdir(_pkgs_dir):
+    _sys.path.insert(0, _os.path.abspath(_pkgs_dir))
+_six_path = _os.path.join(_os.path.dirname(__file__), "..", "..", ".pkgs", "kafka", "vendor", "six.py")
+if _os.path.isfile(_six_path) and "kafka.vendor.six" not in _sys.modules:
+    _spec = _importlib.util.spec_from_file_location("kafka.vendor.six", _six_path)
+    _six = _importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_six)
+    _sys.modules["kafka.vendor.six"] = _six
+    _sys.modules["kafka.vendor.six.moves"] = _six.moves
+# ─────────────────────────────────────────────────────────────────────────────
+
 from kafka import KafkaProducer
 from kafka.errors import KafkaError, NoBrokersAvailable
 from pydantic import BaseModel, ValidationError

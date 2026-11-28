@@ -57,7 +57,7 @@ RUN_ID = f"ref-load-{uuid.uuid4().hex[:8]}"
 # Quarantine helper (psycopg2 — Spark cannot INSERT JSONB)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def quarantine_rows(rejected: list[dict], source_dataset: str, target_table: str, reason: str, detail: str):
+def quarantine_rows(rejected: list, source_dataset: str, target_table: str, reason: str, detail: str):
     if not rejected:
         return
     conn = psycopg2.connect(
@@ -101,10 +101,12 @@ def jdbc_write(df: DataFrame, table: str, mode: str = "append") -> int:
         .option("driver",        "org.postgresql.Driver")
         .option("batchsize",     "1000")
         .option("numPartitions", "2")
+        # Allow Spark string columns to be cast to PostgreSQL enums automatically
+        .option("stringtype",    "unspecified")
         .mode(mode)
         .save()
     )
-    logger.info("Wrote %d rows → %s (mode=%s).", count, table, mode)
+    logger.info("Wrote %d rows → %s.", count, table)
     return count
 
 
@@ -124,7 +126,7 @@ def load_suppliers(spark: SparkSession):
         .withColumn("reliability_score", F.col("reliability_score").cast(DoubleType()))
         .withColumn("is_active",         F.col("is_active").isin("TRUE","true","1").cast(BooleanType()))
     )
-    jdbc_write(clean, "suppliers", mode="overwrite")
+    jdbc_write(clean, "suppliers")
 
 
 def load_stores(spark: SparkSession):
@@ -138,7 +140,7 @@ def load_stores(spark: SparkSession):
         # Replace empty region with NULL
         .withColumn("region", F.when(F.col("region") == "", F.lit(None)).otherwise(F.col("region")))
     )
-    jdbc_write(clean, "stores", mode="overwrite")
+    jdbc_write(clean, "stores")
 
 
 def load_products(spark: SparkSession):
@@ -155,7 +157,7 @@ def load_products(spark: SparkSession):
         .withColumn("is_active",        F.col("is_active").isin("TRUE","true","1").cast(BooleanType()))
         .filter(F.col("unit_price").isNotNull() & (F.col("unit_price") > 0))
     )
-    jdbc_write(clean, "products", mode="overwrite")
+    jdbc_write(clean, "products")
 
 
 def load_orders(spark: SparkSession):
@@ -301,9 +303,36 @@ def load_stockout_risk(spark: SparkSession):
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
+def clear_tables_for_reload(conn, mode: str):
+    """DELETE all rows in reverse FK order before reloading reference data."""
+    cur = conn.cursor()
+    if mode == "full":
+        tables = [
+            "inventory_demand_stockout_risk", "historical_sales",
+            "stock_movements", "shipments", "orders",
+            "products", "stores", "suppliers"
+        ]
+    else:  # reference-only
+        tables = ["products", "stores", "suppliers"]
+    for t in tables:
+        logger.info("Clearing table: %s", t)
+        cur.execute("DELETE FROM {}".format(t))
+    conn.commit()
+    cur.close()
+
+
 def main(mode: str):
     logger.info("LoadReferenceData START  mode=%s  run_id=%s", mode, RUN_ID)
     spark = get_batch_session("LoadReferenceData")
+
+    # Clear existing data in correct FK order before reload
+    if mode in ("full", "reference-only"):
+        conn = psycopg2.connect(
+            host=DBConfig.HOST, port=DBConfig.PORT,
+            dbname=DBConfig.DB, user=DBConfig.USER, password=DBConfig.PASSWORD
+        )
+        clear_tables_for_reload(conn, mode)
+        conn.close()
 
     if mode in ("full", "reference-only"):
         load_suppliers(spark)

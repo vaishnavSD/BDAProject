@@ -15,7 +15,9 @@
 version: "3.9"
 
 x-airflow-common: &airflow-common
-  image: apache/airflow:2.9.1
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
   environment: &airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow_db
@@ -189,13 +191,29 @@ services:
       SPARK_MASTER_HOST: spark-master
       SPARK_MASTER_PORT: 7077
       SPARK_MASTER_WEBUI_PORT: 8081
+      PYTHONPATH: /opt/spark-apps
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: smart_inventory
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory
+      RAW_DATA_BASE: /opt/spark-data/raw
+      REFERENCE_DATA_PATH: /opt/spark-data/raw/reference
+      TRANSACTION_DATA_PATH: /opt/spark-data/raw/transactions
+      HISTORICAL_DATA_PATH: /opt/spark-data/raw/historical
+      STREAMING_DATA_PATH: /opt/spark-data/raw/streaming
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_CHECKPOINT_DIR: /opt/spark-checkpoints
     ports:
       - "18081:8081"   # Spark Master Web UI
       - "7077:7077"   # Spark Master submit port
     volumes:
       - ../batch:/opt/spark-apps/batch
       - ../streaming:/opt/spark-apps/streaming
+      - ../config:/opt/spark-apps/config
       - ../data:/opt/spark-data
+      - ../.env:/opt/spark-apps/.env
       - spark_checkpoints:/opt/spark-checkpoints
     networks:
       - inventory_net
@@ -218,12 +236,27 @@ services:
       SPARK_WORKER_MEMORY: 2G
       SPARK_WORKER_CORES: 2
       SPARK_WORKER_WEBUI_PORT: 8082
+      PYTHONPATH: /opt/spark-apps
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: smart_inventory
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory
+      RAW_DATA_BASE: /opt/spark-data/raw
+      REFERENCE_DATA_PATH: /opt/spark-data/raw/reference
+      TRANSACTION_DATA_PATH: /opt/spark-data/raw/transactions
+      HISTORICAL_DATA_PATH: /opt/spark-data/raw/historical
+      STREAMING_DATA_PATH: /opt/spark-data/raw/streaming
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SPARK_CHECKPOINT_DIR: /opt/spark-checkpoints
     ports:
       - "18082:8082"   # Spark Worker Web UI
     volumes:
       - ../batch:/opt/spark-apps/batch
       - ../streaming:/opt/spark-apps/streaming
+      - ../config:/opt/spark-apps/config
       - ../data:/opt/spark-data
+      - ../.env:/opt/spark-apps/.env
       - spark_checkpoints:/opt/spark-checkpoints
     networks:
       - inventory_net

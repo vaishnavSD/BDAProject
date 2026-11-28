@@ -12,8 +12,9 @@
 
 SPARK_MASTER="spark://spark-master:7077"
 KAFKA_PACKAGE="org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1"
-JDBC_JAR="/opt/bitnami/spark/jars/postgresql-42.7.3.jar"
+JDBC_JAR="/opt/spark/jars/postgresql-42.7.3.jar"
 APPS_DIR="/opt/spark-apps"
+SPARK_SUBMIT="/opt/spark/bin/spark-submit"
 
 JOB=${1:-"all"}
 
@@ -22,7 +23,7 @@ submit_job() {
     local script=$2
     echo ""
     echo "==> Submitting: $name"
-    spark-submit \
+    $SPARK_SUBMIT \
         --master "$SPARK_MASTER" \
         --deploy-mode client \
         --packages "$KAFKA_PACKAGE" \

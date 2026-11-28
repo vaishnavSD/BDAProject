@@ -7,7 +7,8 @@ Routers call these functions and return the results directly.
 from datetime import date
 from typing import Optional, List
 
-from sqlalchemy import select, func, text, desc, and_
+from sqlalchemy import select, func, text, desc, and_, cast, literal
+from sqlalchemy.dialects.postgresql import ENUM as PgEnum
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.app.models.inventory import (
@@ -71,7 +72,7 @@ async def get_alerts(
     if unresolved_only:
         q = q.where(Alert.is_resolved == False)
     if severity:
-        q = q.where(Alert.severity == severity)
+        q = q.where(Alert.severity == cast(literal(severity), PgEnum(name="alert_severity_enum")))
     q = q.order_by(desc(Alert.created_at))
 
     count_q = select(func.count()).select_from(q.subquery())
@@ -190,7 +191,7 @@ async def get_dashboard_summary(db: AsyncSession) -> dict:
     total_stores     = (await db.execute(select(func.count()).where(Store.is_active == True).select_from(Store))).scalar_one()
     total_suppliers  = (await db.execute(select(func.count()).select_from(Supplier))).scalar_one()
     unresolved       = (await db.execute(select(func.count()).where(Alert.is_resolved == False).select_from(Alert))).scalar_one()
-    critical         = (await db.execute(select(func.count()).where(and_(Alert.is_resolved == False, Alert.severity == "CRITICAL")).select_from(Alert))).scalar_one()
+    critical         = (await db.execute(select(func.count()).where(and_(Alert.is_resolved == False, Alert.severity == cast(literal("CRITICAL"), PgEnum(name="alert_severity_enum")))).select_from(Alert))).scalar_one()
     latest_snap_date = await get_latest_snapshot_date(db)
 
     stockout = (await db.execute(

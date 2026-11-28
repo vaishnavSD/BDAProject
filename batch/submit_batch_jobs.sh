@@ -14,8 +14,9 @@
 # =============================================================================
 
 SPARK_MASTER="spark://spark-master:7077"
-JDBC_JAR="/opt/bitnami/spark/jars/postgresql-42.7.3.jar"
+JDBC_JAR="/opt/spark/jars/postgresql-42.7.3.jar"
 APPS_DIR="/opt/spark-apps/batch"
+SPARK_SUBMIT="/opt/spark/bin/spark-submit"
 
 JOB=${1:-"help"}
 shift   # remaining args passed to the Python job
@@ -23,8 +24,9 @@ shift   # remaining args passed to the Python job
 submit() {
     local name=$1
     local script=$2
+    shift 2  # remove name and script; remaining args go to Python
     echo "==> Submitting $name with args: $@"
-    spark-submit \
+    $SPARK_SUBMIT \
         --master "$SPARK_MASTER" \
         --deploy-mode client \
         --jars "$JDBC_JAR" \
