@@ -29,4 +29,11 @@ export const fetchSupplierPerformance   = (params={}) => api.get('/reports/suppl
 export const fetchInventoryTurnover     = (params={}) => api.get('/reports/inventory-turnover', { params });
 export const fetchSuppliers             = ()           => api.get('/reports/suppliers');
 
+// ── Kafka Producer ────────────────────────────────────────────────────────────
+export const fetchKafkaStatus  = ()       => api.get('/kafka/status');
+export const fetchKafkaTopics  = ()       => api.get('/kafka/topics');
+export const publishOrder      = (data)   => api.post('/kafka/publish/order',    data);
+export const publishShipment   = (data)   => api.post('/kafka/publish/shipment', data);
+export const publishDispatch   = (data)   => api.post('/kafka/publish/dispatch', data);
+
 export default api;

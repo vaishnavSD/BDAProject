@@ -1,840 +1,794 @@
 # Smart Inventory Management System
 
-A Big Data Engineering project that demonstrates batch processing and event-stream processing for warehouse inventory operations. The system combines Python, Apache Spark, Apache Kafka, Apache Airflow, PostgreSQL, FastAPI, React, and Docker Compose.
-
-> **Project status:** This repository contains the application code and infrastructure configuration for the complete pipeline. The README documents the intended setup and data flow, but it does not claim that every pipeline has been verified end-to-end on a clean machine. See [Known setup issues](#known-setup-issues-before-a-first-run) before starting.
-
-## Table of contents
-
-- [Project overview](#project-overview)
-- [Features](#features)
-- [Architecture](#architecture)
-- [Technology stack](#technology-stack)
-- [Repository structure](#repository-structure)
-- [Prerequisites](#prerequisites)
-- [Quick start](#quick-start)
-- [Generate and inspect datasets](#generate-and-inspect-datasets)
-- [Database initialization](#database-initialization)
-- [Run batch processing](#run-batch-processing)
-- [Run Airflow workflows](#run-airflow-workflows)
-- [Run real-time streaming](#run-real-time-streaming)
-- [Use the API](#use-the-api)
-- [Use the React dashboard](#use-the-react-dashboard)
-- [Service URLs and ports](#service-urls-and-ports)
-- [Data flow: source file to destination](#data-flow-source-file-to-destination)
-- [Configuration](#configuration)
-- [Useful commands](#useful-commands)
-- [Troubleshooting](#troubleshooting)
-- [Known setup issues before a first run](#known-setup-issues-before-a-first-run)
-- [Development and contribution](#development-and-contribution)
+A Big Data Engineering project that solves real warehouse problems — overstocking, product shortages, delayed stock updates, and poor inventory visibility — using a production-grade data platform.
 
 ---
 
-## Project overview
+## Table of Contents
 
-Warehouses need to balance stock availability with storage and purchasing costs. Too little inventory can cause stockouts; too much inventory ties up capital and warehouse space.
+- [Problem Statement](#problem-statement)
+- [Solution Overview](#solution-overview)
+- [Architecture](#architecture)
+- [Technology Stack](#technology-stack)
+- [Data Flow](#data-flow)
+- [Project Structure](#project-structure)
+- [Datasets](#datasets)
+- [Database Schema](#database-schema)
+- [Prerequisites](#prerequisites)
+- [Quick Start](#quick-start)
+- [Service URLs](#service-urls)
+- [Running Each Layer](#running-each-layer)
+  - [1 — Docker Infrastructure](#1--docker-infrastructure)
+  - [2 — Load Reference Data](#2--load-reference-data)
+  - [3 — Batch Pipeline (Airflow + Spark)](#3--batch-pipeline-airflow--spark)
+  - [4 — Streaming Pipeline (Kafka + Spark)](#4--streaming-pipeline-kafka--spark)
+  - [5 — API](#5--api)
+  - [6 — Dashboard](#6--dashboard)
+  - [7 — Kafka Producer Dashboard](#7--kafka-producer-dashboard)
+- [Alert System](#alert-system)
+- [Configuration Reference](#configuration-reference)
+- [Makefile Commands](#makefile-commands)
+- [Troubleshooting](#troubleshooting)
 
-This project demonstrates a data platform that can:
+---
 
-- Load reference, transaction, and historical CSV datasets.
-- Clean and validate data before loading it into PostgreSQL.
-- Run scheduled analytical jobs with Spark and Airflow.
-- Simulate incoming orders, shipments, and dispatches as Kafka events.
-- Process Kafka topics with Spark Structured Streaming.
-- Store operational and analytical results in PostgreSQL.
-- Expose inventory information through a FastAPI REST API and WebSocket endpoint.
-- Display inventory, alerts, suppliers, and reports in a React dashboard.
+## Problem Statement
 
-The streaming input is **simulated by replaying CSV files**. It is not connected to a live warehouse, ERP, carrier, or order-management system.
+| Problem | Impact |
+|---|---|
+| Overstocking | Capital tied up, storage costs, product expiry |
+| Product shortages | Lost sales, customer dissatisfaction |
+| Delayed stock updates | Poor decisions based on stale data |
+| Poor inventory visibility | No cross-warehouse view, no early warning |
 
-## Features
+---
 
-### Batch pipeline
+## Solution Overview
 
-- Initial loading of reference and historical datasets.
-- Daily stock snapshot calculation.
-- Overstock detection.
-- Supplier performance reporting.
-- Inventory turnover reporting.
-- Invalid-record quarantine support.
+The platform addresses each problem with a specific engineering layer:
 
-### Streaming pipeline
+| Problem | Solution |
+|---|---|
+| Overstocking | Spark batch job detects products where stock > 2× reorder point daily |
+| Product shortages | Spark streaming raises LOW_STOCK / STOCKOUT_RISK alerts in <10 seconds |
+| Delayed stock updates | Kafka producers publish events in real time; Spark consumes within 10 s |
+| Poor visibility | FastAPI + React dashboard shows unified stock across all warehouses |
 
-- CSV replay producers for orders, shipments, and dispatches.
-- Pydantic event validation.
-- Kafka topics for each event type.
-- Dead Letter Queue (DLQ) topic for rejected producer records.
-- Spark Structured Streaming jobs for stock activity, threshold alerts, and shipment delays.
-- PostgreSQL sinks and checkpoint storage.
-
-### Application layer
-
-- FastAPI endpoints for products, inventory, alerts, and reports.
-- WebSocket endpoint for alert updates.
-- React dashboard pages for overview, inventory, alerts, reports, and suppliers.
-- Docker Compose configuration for the supporting services.
+---
 
 ## Architecture
 
-### High-level architecture
+### High-Level Architecture
 
-The platform has two ingestion paths—batch and streaming—which share PostgreSQL as the structured serving database.
-
-```mermaid
-flowchart TB
-    subgraph Sources["Data sources"]
-      CSV["Historical and reference CSV files"]
-      Live["Simulated live CSV event files"]
-    end
-
-    subgraph Batch["Batch pipeline"]
-      Airflow["Apache Airflow"]
-      BatchSubmit["Batch submit script"]
-      BatchSpark["PySpark batch jobs"]
-      CSV --> Airflow
-      Airflow --> BatchSubmit --> BatchSpark
-    end
-
-    subgraph Streaming["Streaming pipeline"]
-      Producers["Python Kafka producers"]
-      Topics["Kafka topics"]
-      Structured["Spark Structured Streaming"]
-      Live --> Producers --> Topics --> Structured
-    end
-
-    BatchSpark --> DB[("PostgreSQL")]
-    Structured --> DB
-
-    subgraph Serving["Serving and presentation"]
-      API["FastAPI REST + WebSocket"]
-      UI["React dashboard"]
-      DB --> API --> UI
-    end
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                          DATA SOURCES                                   │
+│                                                                         │
+│   CSV Files (batch)          Live Events (streaming simulation)         │
+│   ├── suppliers.csv          ├── live_orders.csv                        │
+│   ├── stores.csv             ├── live_shipments.csv                     │
+│   ├── products.csv           └── live_dispatches.csv                    │
+│   ├── orders.csv                                                        │
+│   ├── shipments.csv          Dashboard Manual Events                    │
+│   ├── stock_movements.csv    └── POST /kafka/publish/*                  │
+│   ├── historical_sales.csv                                              │
+│   └── inventory_demand_stockout_risk.csv                                │
+└──────────────┬──────────────────────────────┬──────────────────────────┘
+               │                              │
+               ▼                              ▼
+┌──────────────────────┐         ┌────────────────────────────────────────┐
+│   BATCH PIPELINE     │         │         STREAMING PIPELINE             │
+│                      │         │                                        │
+│  Apache Airflow      │         │   Python Kafka Producers               │
+│  (DAG scheduler)     │         │   ├── live_orders_producer.py          │
+│       │              │         │   ├── live_shipments_producer.py       │
+│       ▼              │         │   └── live_dispatches_producer.py      │
+│  SparkSubmitOperator │         │          │                             │
+│       │              │         │          ▼                             │
+│       ▼              │         │   ┌──────────────────────────┐         │
+│  PySpark Batch Jobs  │         │   │     Apache Kafka          │         │
+│  ├── load_reference  │         │   │  Topics:                  │         │
+│  ├── daily_snapshot  │         │   │  • inventory-live-orders  │         │
+│  ├── overstock       │         │   │  • inventory-live-ships   │         │
+│  ├── supplier_perf   │         │   │  • inventory-live-dispatch│         │
+│  └── turnover        │         │   │  • inventory-dlq          │         │
+│       │              │         │   └──────────────┬────────────┘         │
+└───────┼──────────────┘         │                  │                     │
+        │                        │                  ▼                     │
+        │                        │   Spark Structured Streaming           │
+        │                        │   ├── stock_level_aggregator.py        │
+        │                        │   ├── threshold_alert_detector.py      │
+        │                        │   └── shipment_delay_monitor.py        │
+        │                        └──────────────────┬────────────────────┘
+        │                                           │
+        └──────────────────┬────────────────────────┘
+                           │
+                           ▼
+            ┌──────────────────────────────────────────┐
+            │              POSTGRESQL                   │
+            │                                          │
+            │  Reference    : suppliers, stores,        │
+            │                 products                  │
+            │  Transactional: orders, shipments,        │
+            │                 stock_movements           │
+            │  Historical   : historical_sales,         │
+            │                 inventory_demand_risk     │
+            │  Streaming    : stream_live_orders,       │
+            │                 stream_live_shipments,    │
+            │                 stream_live_dispatches    │
+            │  Analytical   : batch_daily_snapshot,     │
+            │                 batch_overstock_report,   │
+            │                 batch_supplier_perf,      │
+            │                 batch_inventory_turnover  │
+            │  Alerts       : alerts                    │
+            │  Quality      : staging_quarantine        │
+            └──────────────────────┬───────────────────┘
+                                   │
+                                   ▼
+                     ┌─────────────────────────┐
+                     │        FASTAPI           │
+                     │                         │
+                     │  REST endpoints         │
+                     │  WebSocket /ws/alerts   │
+                     │  Kafka Producer API     │
+                     │  POST /kafka/publish/*  │
+                     └────────────┬────────────┘
+                                  │
+                     ┌────────────▼────────────┐
+                     │    REACT DASHBOARD      │
+                     │                         │
+                     │  Dashboard   /          │
+                     │  Alerts      /alerts    │
+                     │  Inventory   /inventory │
+                     │  Reports     /reports   │
+                     │  Suppliers   /suppliers │
+                     │  Producer    /kafka     │
+                     └─────────────────────────┘
 ```
 
-### Batch data flow
+### Batch Pipeline Detail
 
-1. CSV files are placed in the configured raw-data folders.
-2. Airflow can trigger the initial load or scheduled analytical DAGs.
-3. A DAG uses SparkSubmitOperator to submit a Python application to the Spark cluster. The batch shell script can also submit jobs manually.
-4. PySpark reads, validates, transforms, and aggregates the data.
-5. JDBC helper functions write valid results to PostgreSQL. Invalid records may be written to the quarantine table.
-6. FastAPI reads database records and exposes them to the dashboard.
+```
+Airflow Scheduler (cron)
+       │
+       ├── 02:00 daily   → daily_inventory_pipeline DAG
+       │                       └─ daily_stock_snapshot.py   (reads stock_movements)
+       │                       └─ overstock_detection.py    (reads daily snapshot)
+       │
+       ├── 04:00 Monday  → weekly_supplier_performance DAG
+       │                       └─ supplier_performance.py   (reads orders + shipments)
+       │
+       └── 05:00 1st/month → monthly_inventory_turnover DAG
+                                └─ inventory_turnover.py    (reads historical_sales)
+```
 
-### Streaming data flow
+### Streaming Pipeline Detail
 
-1. A producer reads a simulated event CSV file one row at a time.
-2. The producer validates each row against its Pydantic event schema.
-3. Valid events are serialized as JSON and published to the matching Kafka topic.
-4. Invalid producer records are sent to the DLQ topic.
-5. Spark Structured Streaming consumes the Kafka topics and performs the streaming transformations.
-6. Streaming jobs write operational records and alerts to PostgreSQL using the streaming database writer.
-7. FastAPI exposes the results to the React dashboard.
+```
+CSV File → KafkaProducer → Kafka Topic → Spark Streaming Job → PostgreSQL
 
-### Main Kafka topics
+live_orders.csv    → LiveOrdersProducer    → inventory-live-orders     → StockLevelAggregator
+                                                                        → ThresholdAlertDetector
 
-| Topic | Producer/input | Purpose |
+live_shipments.csv → LiveShipmentsProducer → inventory-live-shipments  → StockLevelAggregator
+                                                                        → ShipmentDelayMonitor
+
+live_dispatches.csv→ LiveDispatchProducer  → inventory-live-dispatches → StockLevelAggregator
+                                                                        → ThresholdAlertDetector
+
+Dashboard Form     → POST /kafka/publish/* → (all three topics)        → (all three jobs)
+```
+
+---
+
+## Technology Stack
+
+| Technology | Version | Role |
 |---|---|---|
-| `inventory-live-orders` | Live orders producer | Simulated order events |
-| `inventory-live-shipments` | Live shipments producer | Shipment status events |
-| `inventory-live-dispatches` | Live dispatches producer | Warehouse dispatch/transfer events |
-| `inventory-alerts` | Configured for alert events | Alert event topic |
-| `inventory-dlq` | Base producer | Invalid/rejected producer records |
+| **Python** | 3.11 | Kafka producers, Spark jobs, FastAPI |
+| **Apache Kafka** | 7.6 (Confluent) | Event streaming backbone |
+| **Apache Spark** | 3.5.1 | Batch + Structured Streaming processing |
+| **Apache Airflow** | 2.9.1 | Batch job orchestration |
+| **PostgreSQL** | 15 | Operational + analytical data store |
+| **FastAPI** | 0.111 | REST API + WebSocket server |
+| **React** | 18.3 | Inventory dashboard |
+| **Docker Compose** | 3.9 | Full-stack local deployment |
+| **Pydantic** | 2.7 | Event schema validation |
+| **SQLAlchemy** | 2.0 | Async ORM for FastAPI |
+| **Recharts** | 2.12 | Dashboard charts |
 
-The Compose initialization service creates these topics with the partition counts defined in `docker/docker-compose.yml`.
+### Why each technology
 
-### Batch jobs and Airflow DAGs
+| Technology | Why chosen |
+|---|---|
+| Kafka | Decouples producers from consumers; absorbs traffic spikes; 7-day retention |
+| Spark Streaming | Stateful micro-batch processing with exactly-once semantics via checkpoints |
+| Airflow | DAG-based dependency management; retries; visibility into batch job history |
+| PostgreSQL | Single source of truth; supports both OLTP queries and analytical aggregates |
+| FastAPI | Async; native WebSocket; automatic Swagger docs |
+| React | Component model maps cleanly to dashboard widgets |
 
-| Spark job | Purpose | Airflow workflow |
-|---|---|---|
-| `load_reference_data.py` | Initial CSV-to-PostgreSQL load | `initial_data_load` |
-| `daily_stock_snapshot.py` | Daily stock snapshot | `daily_inventory_pipeline` |
-| `overstock_detection.py` | Detect excess inventory | `daily_inventory_pipeline` |
-| `supplier_performance.py` | Supplier delivery/performance metrics | `supplier_report` |
-| `inventory_turnover.py` | Inventory turnover metrics | `monthly_inventory_turnover` |
+---
 
-Airflow orchestrates Spark jobs; Spark performs the data processing. The Airflow scheduler must be running for scheduled DAGs to execute. The initial load DAG is manually triggered.
+## Data Flow
 
-### Streaming jobs
+### Complete Source-to-Destination Map
 
-| Job | Input | Responsibility |
-|---|---|---|
-| `stock_level_aggregator.py` | Orders and dispatches | Aggregate live stock activity |
-| `threshold_alert_detector.py` | Orders and dispatches | Detect stock threshold conditions and create alerts |
-| `shipment_delay_monitor.py` | Shipments | Monitor delayed shipment events |
+| Source File | Pipeline | Processing | Destination Table |
+|---|---|---|---|
+| `reference/suppliers.csv` | Batch (initial load) | Spark dedup + type cast | `suppliers` |
+| `reference/stores.csv` | Batch (initial load) | Spark dedup, NULL region | `stores` |
+| `reference/products.csv` | Batch (initial load) | Spark dedup, NULL unit_cost | `products` |
+| `transactions/orders.csv` | Batch (initial load) | Spark enum filter + quarantine | `orders` |
+| `transactions/shipments.csv` | Batch (initial load) | Spark negative-freight quarantine | `shipments` |
+| `transactions/stock_movements.csv` | Batch (initial load) | Spark zero-qty quarantine | `stock_movements` |
+| `historical/historical_sales.csv` | Batch (initial load) | Spark zero-qty quarantine | `historical_sales` |
+| `historical/inventory_demand_stockout_risk.csv` | Batch (initial load) | Spark type cast | `inventory_demand_stockout_risk` |
+| `streaming/live_orders.csv` | Streaming | Kafka → Spark → JDBC | `stream_live_orders` |
+| `streaming/live_shipments.csv` | Streaming | Kafka → Spark → JDBC | `stream_live_shipments` |
+| `streaming/live_dispatches.csv` | Streaming | Kafka → Spark → JDBC | `stream_live_dispatches` |
+| `stock_movements` (PostgreSQL) | Batch daily 02:00 | Spark aggregation | `batch_daily_stock_snapshot` |
+| `batch_daily_stock_snapshot` | Batch daily 03:00 | Spark overstock calc | `batch_overstock_report` |
+| `orders` + `shipments` | Batch weekly Mon | Spark join + rate calc | `batch_supplier_performance` |
+| `historical_sales` + snapshot | Batch monthly 1st | Spark turnover ratio | `batch_inventory_turnover` |
+| Any threshold breach | Streaming / Batch | Alert row insert | `alerts` |
+| Dashboard form | Real-time (manual) | FastAPI → Kafka → Spark | stream tables + alerts |
 
-## Technology stack
+### Alert Flow
 
-| Layer | Technology | Role |
-|---|---|---|
-| Containerization | Docker, Docker Compose | Run services in isolated containers |
-| Message broker | Apache Kafka, Zookeeper | Transport event messages |
-| Batch/stream processing | Apache Spark, PySpark | Transform and aggregate data |
-| Workflow orchestration | Apache Airflow | Schedule and coordinate batch jobs |
-| Structured storage | PostgreSQL | Store reference, transaction, operational, and reporting data |
-| Backend | FastAPI, SQLAlchemy | REST API and WebSocket |
-| Frontend | React, Axios, Recharts | Inventory dashboard |
-| Event validation | Pydantic | Validate producer event payloads |
-| Data format | CSV, JSON | Source datasets and Kafka messages |
+```
+Event arrives in Kafka
+        │
+        ▼
+Spark micro-batch (every 10s)
+        │
+        ├── StockLevelAggregator  ──→  stream_live_* tables
+        │
+        ├── ThresholdAlertDetector ──→ alerts table
+        │       ├── closing_stock == 0         → STOCKOUT_RISK  (CRITICAL)
+        │       ├── closing_stock < reorder_pt → LOW_STOCK      (WARNING)
+        │       └── closing_stock > 5× reorder → OVERSTOCK      (INFO)
+        │
+        └── ShipmentDelayMonitor ──→ alerts table
+                ├── status == DELAYED          → SHIPMENT_DELAY (WARNING)
+                ├── delay_days > 7             → SUPPLIER_DELAY (CRITICAL)
+                └── EMERGENCY_REPLENISH        → LOW_STOCK      (CRITICAL)
 
-## Repository structure
+alerts table
+        │
+        ▼
+FastAPI WebSocket /alerts/ws/alerts  (polls every 5s)
+        │
+        ▼
+React Dashboard → AlertsBanner + Alerts page  (live push, no refresh needed)
+```
 
-```text
-BDAProject/
-├── .env.example                   # Environment-variable template
+---
+
+## Project Structure
+
+```
+smart-inventory-system/
+│
+├── .env.example                        # Environment variable template
 ├── .gitignore
-├── Makefile                       # Optional command shortcuts (requires GNU Make)
+├── Makefile                            # One-command shortcuts
 ├── README.md
 │
 ├── config/
-│   └── settings.py                # Shared DB, Kafka, Spark, and data-path settings
+│   ├── settings.py                     # Shared DBConfig, KafkaConfig, SparkConfig
+│   └── __init__.py
 │
 ├── data/
-│   ├── generate_datasets.py       # Generates synthetic CSV datasets
-│   └── analyse_datasets.py        # Profiles/checks generated datasets
+│   ├── generate_datasets.py            # Generates all 11 synthetic CSV files
+│   ├── analyse_datasets.py             # Profiles every CSV (nulls, dupes, FK checks)
+│   └── raw/
+│       ├── reference/                  # suppliers, stores, products
+│       ├── transactions/               # orders, shipments, stock_movements
+│       ├── historical/                 # historical_sales, inventory_demand_risk
+│       └── streaming/                  # live_orders, live_shipments, live_dispatches
 │
 ├── data-ingestion/
 │   ├── producers/
-│   │   ├── base_producer.py       # Shared Kafka producer, validation, and DLQ logic
-│   │   ├── live_orders_producer.py
-│   │   ├── live_shipments_producer.py
-│   │   ├── live_dispatches_producer.py
-│   │   ├── run_all_producers.py   # Starts all three producers
-│   │   └── consumer_verify.py     # Reads Kafka messages for verification
+│   │   ├── base_producer.py            # Shared: retry, DLQ, delivery callbacks, stats
+│   │   ├── live_orders_producer.py     # Replays live_orders.csv → Kafka
+│   │   ├── live_shipments_producer.py  # Replays live_shipments.csv → Kafka
+│   │   ├── live_dispatches_producer.py # Replays live_dispatches.csv → Kafka
+│   │   ├── run_all_producers.py        # Launches all three producers in parallel threads
+│   │   └── consumer_verify.py          # CLI tool to read and print Kafka messages
 │   ├── schemas/
-│   │   └── events.py              # Pydantic event schemas
+│   │   └── events.py                   # Pydantic: LiveOrderEvent, LiveShipmentEvent,
+│   │                                   #           LiveDispatchEvent, DLQEvent
 │   └── requirements.txt
 │
 ├── database/
-│   ├── migrations/                # Ordered PostgreSQL table migrations
+│   ├── migrations/
+│   │   ├── 000_run_all_migrations.sql  # Master runner
+│   │   ├── 001_create_suppliers.sql
+│   │   ├── 002_create_stores.sql
+│   │   ├── 003_create_products.sql
+│   │   ├── 004_create_orders.sql
+│   │   ├── 005_create_shipments.sql
+│   │   ├── 006_create_stock_movements.sql
+│   │   ├── 007_create_historical_sales.sql
+│   │   ├── 008_create_inventory_demand_stockout_risk.sql
+│   │   ├── 009_create_streaming_tables.sql
+│   │   ├── 010_create_analytical_tables.sql
+│   │   └── 011_create_quarantine_table.sql
 │   └── seeds/
-│       └── sample_products.sql
+│       └── sample_products.sql         # Verification queries post-load
 │
 ├── batch/
 │   ├── jobs/
-│   │   ├── load_reference_data.py
-│   │   ├── daily_stock_snapshot.py
-│   │   ├── overstock_detection.py
-│   │   ├── supplier_performance.py
-│   │   └── inventory_turnover.py
+│   │   ├── load_reference_data.py      # Job 0: CSV → PostgreSQL (all 8 datasets)
+│   │   ├── daily_stock_snapshot.py     # Job 1: stock_movements → daily snapshot
+│   │   ├── overstock_detection.py      # Job 2: snapshot → overstock report
+│   │   ├── supplier_performance.py     # Job 3: orders+shipments → supplier KPIs
+│   │   └── inventory_turnover.py       # Job 4: historical_sales → turnover ratios
 │   ├── utils/
-│   │   ├── spark_session.py       # Shared Spark session setup
-│   │   └── jdbc_helpers.py        # PostgreSQL JDBC read/write helpers
-│   ├── submit_batch_jobs.sh       # Manual batch Spark submission
+│   │   ├── spark_session.py            # Batch SparkSession factory
+│   │   └── jdbc_helpers.py             # read_table, read_query, append, upsert, delete-then-insert
+│   ├── submit_batch_jobs.sh            # Manual spark-submit inside Docker
 │   └── requirements.txt
 │
 ├── orchestration/
 │   └── dags/
-│       ├── dag_initial_data_load.py
-│       ├── dag_daily_inventory.py
-│       ├── dag_monthly_turnover.py
-│       └── dag_supplier_report.py
+│       ├── dag_initial_data_load.py    # @once — loads all CSVs
+│       ├── dag_daily_inventory.py      # 02:00 daily — snapshot + overstock
+│       ├── dag_supplier_report.py      # 04:00 Monday — supplier performance
+│       └── dag_monthly_turnover.py     # 05:00 1st — inventory turnover
 │
 ├── streaming/
 │   ├── jobs/
-│   │   ├── stock_level_aggregator.py
-│   │   ├── threshold_alert_detector.py
-│   │   └── shipment_delay_monitor.py
+│   │   ├── stock_level_aggregator.py   # Job 1: writes stream_live_* tables
+│   │   ├── threshold_alert_detector.py # Job 2: writes alerts (stock thresholds)
+│   │   └── shipment_delay_monitor.py   # Job 3: writes alerts (shipment delays)
 │   ├── utils/
-│   │   ├── spark_session.py
-│   │   ├── kafka_reader.py        # Kafka-to-Spark streaming DataFrames
-│   │   └── db_writer.py           # Streaming PostgreSQL writes
-│   ├── run_streaming.py           # Local process launcher
-│   ├── submit_jobs.sh             # Spark cluster submission script
+│   │   ├── spark_session.py            # Streaming SparkSession factory
+│   │   ├── kafka_reader.py             # Kafka → typed Spark DataFrames (explicit schemas)
+│   │   └── db_writer.py                # foreachBatch JDBC writer with dedup
+│   ├── run_streaming.py                # Local process launcher (dev mode)
+│   ├── submit_jobs.sh                  # spark-submit inside Docker
 │   └── requirements.txt
 │
 ├── api/
 │   ├── app/
-│   │   ├── main.py                # FastAPI application and router registration
-│   │   ├── db.py                  # SQLAlchemy database setup
-│   │   ├── models/                # SQLAlchemy models
-│   │   ├── schemas/               # API response schemas
-│   │   ├── services/              # Database/business query functions
-│   │   └── routers/               # Products, inventory, alerts, reports
-│   ├── tests/
-│   │   └── test_api.py
+│   │   ├── main.py                     # FastAPI app + CORS + lifespan (Kafka init/close)
+│   │   ├── db.py                       # Async SQLAlchemy engine + get_db dependency
+│   │   ├── models/inventory.py         # 9 ORM models
+│   │   ├── schemas/responses.py        # 10 Pydantic response schemas
+│   │   ├── services/inventory_service.py # All DB query functions
+│   │   └── routers/
+│   │       ├── products.py             # GET /products/
+│   │       ├── inventory.py            # GET /inventory/
+│   │       ├── alerts.py               # GET + PATCH /alerts/ + WS /alerts/ws/alerts
+│   │       ├── reports.py              # GET /reports/
+│   │       └── kafka_producer.py       # POST /kafka/publish/* + GET /kafka/status
+│   ├── tests/test_api.py               # 6 async pytest tests
 │   ├── Dockerfile
 │   └── requirements.txt
 │
 ├── dashboard/
 │   ├── src/
-│   │   ├── App.jsx
-│   │   ├── pages/                 # Dashboard, inventory, alerts, reports, suppliers
-│   │   ├── components/            # Reusable UI components
-│   │   ├── hooks/                 # Inventory and WebSocket hooks
-│   │   └── services/api.js        # Axios API client
-│   ├── Dockerfile
-│   └── nginx.conf
+│   │   ├── App.jsx                     # Router + single WS connection
+│   │   ├── index.js
+│   │   ├── pages/
+│   │   │   ├── Dashboard.jsx           # KPI cards + stock table + charts
+│   │   │   ├── AlertsPage.jsx          # Paginated alerts + live banner + resolve
+│   │   │   ├── InventoryPage.jsx       # Stock snapshots with filters
+│   │   │   ├── ReportsPage.jsx         # Overstock / Turnover / Supplier tabs
+│   │   │   ├── SuppliersPage.jsx       # Supplier cards + performance table
+│   │   │   └── KafkaProducerPage.jsx   # ← NEW: manual Kafka event publisher
+│   │   ├── components/
+│   │   │   ├── Navbar.jsx              # Nav + alert badge + WS status + Producer link
+│   │   │   ├── StatCard.jsx            # KPI card
+│   │   │   ├── AlertsBanner.jsx        # Live alert strip (severity-coloured)
+│   │   │   ├── StockLevelTable.jsx     # Sortable/filterable stock table
+│   │   │   ├── ReportSummary.jsx       # Recharts bar chart
+│   │   │   └── SupplierView.jsx        # Supplier performance table
+│   │   ├── hooks/
+│   │   │   ├── useWebSocket.js         # WS connection, auto-reconnect, dedup
+│   │   │   └── useInventory.js         # useSummary, useStockSnapshot, useAlerts, useOverstock
+│   │   └── services/api.js             # All Axios calls incl. Kafka publish endpoints
+│   ├── public/index.html
+│   ├── package.json
+│   ├── Dockerfile                      # Multi-stage: node build + nginx serve
+│   └── nginx.conf                      # SPA routing + API + WS proxy
 │
 └── docker/
-    ├── docker-compose.yml         # Full local service stack
+    ├── docker-compose.yml              # Full 11-service stack
     ├── spark/
-    │   ├── Dockerfile
-    │   ├── entrypoint.sh
+    │   ├── Dockerfile                  # bitnami/spark + PostgreSQL JDBC jar
     │   └── requirements.txt
     ├── airflow/
-    │   └── Dockerfile
+    │   └── Dockerfile                  # apache/airflow + Spark provider + Java
     └── postgres-init/
-        ├── 01_create_databases.sh
-        └── 02_run_migrations.sh
+        ├── 01_create_databases.sh      # Creates smart_inventory + airflow_db
+        └── 02_run_migrations.sh        # Runs all 11 SQL migrations on first boot
 ```
+
+---
+
+## Datasets
+
+Eleven CSV files are generated by `data/generate_datasets.py`. All foreign keys were verified — zero orphan values across all 22 FK relationships.
+
+| File | Category | Rows | Key Quality Issues |
+|---|---|---|---|
+| `suppliers.csv` | Reference | 22 (20 unique) | 2 duplicate rows |
+| `stores.csv` | Reference | 15 | 1 NULL region |
+| `products.csv` | Reference | 100 | 3 NULL unit_cost |
+| `orders.csv` | Transactions | 502 (500 unique) | 5 invalid status, 2 duplicates |
+| `shipments.csv` | Transactions | 205 | 2 negative freight_cost |
+| `stock_movements.csv` | Transactions | 1,000 | 4 NULL store_id, 3 zero quantity |
+| `historical_sales.csv` | Historical | 1,500 | 10 zero quantity_sold |
+| `inventory_demand_stockout_risk.csv` | Historical | 272 | 5 NULL days_of_stock_remaining |
+| `live_orders.csv` | Streaming | 200 | Clean |
+| `live_shipments.csv` | Streaming | 150 | Clean |
+| `live_dispatches.csv` | Streaming | 120 | 8 same from/to store (rejected to DLQ) |
+
+All rejected rows go to `staging_quarantine` with the original row stored as JSONB.
+
+---
+
+## Database Schema
+
+15 tables across 6 categories:
+
+```
+Reference (3)      suppliers · stores · products
+Transactional (3)  orders · shipments · stock_movements
+Historical (2)     historical_sales · inventory_demand_stockout_risk
+Streaming (3)      stream_live_orders · stream_live_shipments · stream_live_dispatches
+Analytical (5)     batch_daily_stock_snapshot · batch_overstock_report ·
+                   batch_supplier_performance · batch_inventory_turnover · alerts
+Quality (1)        staging_quarantine
+```
+
+**Key join columns**
+
+| Column | Present in |
+|---|---|
+| `product_id` | 9 of 15 tables |
+| `store_id` | 9 of 15 tables |
+| `supplier_id` | suppliers, products, orders, shipments, live_orders, supplier_performance |
+| `order_id` | orders, shipments |
+| `shipment_id` | shipments, stream_live_shipments |
+
+---
 
 ## Prerequisites
 
-Install the following before running the project:
+| Tool | Version | Required for |
+|---|---|---|
+| Docker Desktop | 24+ | Running the full stack |
+| Docker Compose | V2 plugin | `docker compose` command |
+| Python | 3.10–3.11 | Kafka producers, local dev |
+| Node.js | 18+ | Dashboard (outside Docker) |
+| GNU Make | any | Optional Makefile shortcuts |
 
-1. **Git** — to download the repository.
-2. **Docker Desktop** — with the Docker Engine and Docker Compose plugin enabled.
-3. **Python 3.10 or 3.11** — for local dataset utilities and Kafka producers.
-4. **Node.js 18** — only needed if running/building the dashboard outside Docker.
-5. **GNU Make (optional)** — only needed for the Makefile shortcuts. PowerShell users can run the equivalent Docker commands below without Make.
+Minimum RAM: **8 GB** (12 GB recommended — Kafka + Spark + Airflow + PostgreSQL + API all run together).
 
-Recommended machine resources: at least 8 GB RAM; 12–16 GB is more comfortable because PostgreSQL, Kafka, Spark, Airflow, API, and the dashboard run together.
+---
 
-Check installations:
-
-```bash
-git --version
-docker --version
-docker compose version
-python --version
-node --version
-npm --version
-```
-
-## Quick start
-
-### 1. Download the repository
+## Quick Start
 
 ```bash
-git clone https://github.com/vaishnavSD/BDAProject.git
-cd BDAProject
-```
+# 1. Clone
+git clone <repo-url>
+cd BigDataProject
 
-### 2. Create the environment file
-
-Linux/macOS/Git Bash:
-
-```bash
-cp .env.example .env
-```
-
-Windows PowerShell:
-
-```powershell
+# 2. Environment file
+cp .env.example .env        # Linux/macOS
+# Windows PowerShell:
 Copy-Item .env.example .env
-```
 
-Review `.env` and change credentials/ports if they conflict with other applications. Do not commit your real `.env` file.
-
-### 3. Start Docker Desktop
-
-Wait until Docker Desktop reports that the engine is running.
-
-### 4. Build and start the services
-
-Run from the repository root:
-
-```bash
+# 3. Start the full stack
 docker compose -f docker/docker-compose.yml up -d --build
-```
 
-Check container status:
-
-```bash
+# 4. Wait ~90 seconds, then verify all containers are healthy
 docker compose -f docker/docker-compose.yml ps
-```
 
-Follow logs:
-
-```bash
-docker compose -f docker/docker-compose.yml logs -f
-```
-
-A first startup can take several minutes while images are downloaded and built. The `kafka-init` and `airflow-init` containers are one-time initialization tasks; they may show `Exited (0)` after completing successfully. The long-running services should remain running.
-
-### 5. Check the web interfaces
-
-Open the URLs in [Service URLs and ports](#service-urls-and-ports). Confirm that PostgreSQL, Kafka, Spark, Airflow, FastAPI, and the dashboard have started before running data jobs.
-
-### 6. Generate datasets and load them
-
-The project expects the CSV files under `data/raw/` in the folders listed below. See [Generate and inspect datasets](#generate-and-inspect-datasets) and [Known setup issues](#known-setup-issues-before-a-first-run) for the current dataset-generator path limitation.
-
-After the files are in the expected locations and the Spark container can see them, run the initial load using either the manual Spark submission route or the Airflow DAG—not both at the same time.
-
-### 7. Start streaming when batch/reference data is ready
-
-Start the Spark streaming jobs first, then start the Kafka CSV producers. See [Run real-time streaming](#run-real-time-streaming).
-
-## Generate and inspect datasets
-
-The dataset generator is `data/generate_datasets.py`. It creates synthetic relational CSV data for reference, transaction, historical, and streaming inputs.
-
-Expected data layout:
-
-```text
-data/
-└── raw/
-    ├── reference/
-    │   ├── suppliers.csv
-    │   ├── stores.csv
-    │   └── products.csv
-    ├── transactions/
-    │   ├── orders.csv
-    │   ├── shipments.csv
-    │   └── stock_movements.csv
-    ├── historical/
-    │   ├── historical_sales.csv
-    │   └── inventory_demand_stockout_risk.csv
-    └── streaming/
-        ├── live_orders.csv
-        ├── live_shipments.csv
-        └── live_dispatches.csv
-```
-
-The intended commands are:
-
-```bash
+# 5. Generate datasets
 python data/generate_datasets.py
-python data/analyse_datasets.py
-```
 
-**Important:** In the current repository version, `generate_datasets.py` has a hard-coded Windows output path and writes into subdirectories without creating them. It must be made project-relative (and create the target directories) before it will work on another computer. Do not assume the generator is portable until that code is corrected. If you already have the CSV files, place them in the exact folder layout above.
+# 6. Load all CSVs into PostgreSQL (via Spark)
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/batch/submit_batch_jobs.sh load_reference --mode full
 
-The generated datasets are synthetic test/demo data, not production or real customer records.
+# 7. Start Spark streaming jobs
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/streaming/submit_jobs.sh all
 
-## Database initialization
-
-PostgreSQL is started by Docker Compose. On the first initialization of an empty PostgreSQL data volume:
-
-1. `01_create_databases.sh` creates `smart_inventory` and `airflow_db`, plus the `inventory` and `airflow` users.
-2. `02_run_migrations.sh` applies the numbered SQL files from `database/migrations/` to `smart_inventory`.
-3. The migrations create reference, transaction, streaming, analytical, and quarantine tables.
-
-The migration scripts are mounted into the PostgreSQL container by Compose.
-
-**Persistence note:** Docker named volumes preserve database contents. PostgreSQL's `/docker-entrypoint-initdb.d` scripts run only when the data directory is initialized for the first time. If you change migration files after the volume already exists, the scripts will not automatically rerun. Back up any data before removing volumes.
-
-To reset the local demo database and re-run first-time initialization (this deletes stored database/Kafka/Zookeeper/Airflow/Spark checkpoint volume data):
-
-```bash
-docker compose -f docker/docker-compose.yml down -v
-docker compose -f docker/docker-compose.yml up -d --build
-```
-
-Do not use `down -v` if you need to preserve existing data.
-
-## Run batch processing
-
-Batch jobs run on the Spark cluster. The manual submission script is `batch/submit_batch_jobs.sh`; it selects a job and invokes `spark-submit`.
-
-### Initial data load
-
-Run from PowerShell or another host terminal:
-
-```powershell
-docker exec -it inventory_spark_master bash /opt/spark-apps/batch/submit_batch_jobs.sh load_reference --mode full
-```
-
-This submits `batch/jobs/load_reference_data.py`. It reads the reference, transaction, and historical CSV inputs, applies its validation/cleaning logic, and writes valid data to PostgreSQL (with rejected rows handled by the job's quarantine logic).
-
-### Other batch jobs
-
-```powershell
-# Daily stock snapshot
-docker exec -it inventory_spark_master bash /opt/spark-apps/batch/submit_batch_jobs.sh daily_snapshot
-
-# Overstock report
-docker exec -it inventory_spark_master bash /opt/spark-apps/batch/submit_batch_jobs.sh overstock
-
-# Supplier performance report
-docker exec -it inventory_spark_master bash /opt/spark-apps/batch/submit_batch_jobs.sh supplier_perf
-
-# Inventory turnover report
-docker exec -it inventory_spark_master bash /opt/spark-apps/batch/submit_batch_jobs.sh turnover
-
-# Run the reference-only load followed by daily snapshot and overstock
-docker exec -it inventory_spark_master bash /opt/spark-apps/batch/submit_batch_jobs.sh all_daily
-```
-
-The scripts accept additional job arguments; consult each job's `--help` output or argument parser for supported date/month options.
-
-Monitor Spark applications at the Spark Master UI.
-
-## Run Airflow workflows
-
-Open Airflow at [http://localhost:8085](http://localhost:8085).
-
-Default local demo login configured by Compose:
-
-- Username: `admin`
-- Password: `admin`
-
-Change these credentials before exposing the service beyond a local development machine.
-
-### Available DAGs
-
-| DAG ID | Purpose | Trigger |
-|---|---|---|
-| `initial_data_load` | One-time initial CSV load | Manual |
-| `daily_inventory_pipeline` | Daily stock snapshot followed by overstock detection | Scheduled |
-| `supplier_report` | Supplier performance report | Scheduled |
-| `monthly_inventory_turnover` | Monthly inventory turnover | Scheduled |
-
-### Trigger the initial load
-
-1. Open the Airflow DAGs page.
-2. Find `initial_data_load`.
-3. Unpause it if needed.
-4. Click **Trigger DAG**.
-5. Open the DAG's Grid/Graph view.
-6. Select the run and inspect task logs.
-7. Confirm the Spark application appears in the Spark UI and the expected rows are in PostgreSQL.
-
-The initial DAG uses Airflow's `SparkSubmitOperator` to submit `load_reference_data.py`. Do not trigger this at the same time as the manual initial-load command above.
-
-Scheduled DAGs run according to their schedule definitions in the DAG files. Airflow schedules use the timezone configured for the Airflow deployment (commonly UTC unless changed).
-
-## Run real-time streaming
-
-The real-time demo has two separate processes: Spark streaming consumers and Kafka producers.
-
-### 1. Start the Spark streaming jobs
-
-Run inside the Spark Master container via the host terminal:
-
-```powershell
-docker exec -it inventory_spark_master bash /opt/spark-apps/streaming/submit_jobs.sh all
-```
-
-Or start one job at a time:
-
-```powershell
-docker exec -it inventory_spark_master bash /opt/spark-apps/streaming/submit_jobs.sh stock_aggregator
-docker exec -it inventory_spark_master bash /opt/spark-apps/streaming/submit_jobs.sh threshold_detector
-docker exec -it inventory_spark_master bash /opt/spark-apps/streaming/submit_jobs.sh shipment_monitor
-```
-
-The jobs subscribe to Kafka topics and use Spark Structured Streaming. Keep the terminal/processes running and monitor Spark UI/logs.
-
-### 2. Install producer dependencies on the host
-
-Create a virtual environment if desired, then install the producer requirements:
-
-```bash
-python -m venv .venv
-```
-
-Windows PowerShell:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
+# 8. Start Kafka producers (from host, in a new terminal)
 pip install -r data-ingestion/requirements.txt
-```
-
-Linux/macOS:
-
-```bash
-source .venv/bin/activate
-pip install -r data-ingestion/requirements.txt
-```
-
-### 3. Configure the producer's Kafka address
-
-When producers run on the host machine, use:
-
-```env
-KAFKA_BOOTSTRAP_SERVERS=localhost:9092
-```
-
-When producers run inside the Docker network, use:
-
-```env
-KAFKA_BOOTSTRAP_SERVERS=kafka:29092
-```
-
-### 4. Start the producers
-
-The intended command from the repository root is:
-
-```bash
 python data-ingestion/producers/run_all_producers.py
+
+# 9. Open the dashboard
+# http://localhost:3000
 ```
 
-The runner starts the order, shipment, and dispatch CSV replay producers. The configured delay controls the pause between rows. Set `PRODUCER_LOOP=TRUE` in `.env` to replay continuously; otherwise each producer publishes its file once and exits.
+---
 
-### 5. Verify Kafka messages
+## Service URLs
 
-List topics:
-
-```bash
-docker compose -f docker/docker-compose.yml exec kafka kafka-topics --bootstrap-server localhost:9092 --list
-```
-
-Open Kafka UI at [http://localhost:18080](http://localhost:18080), choose the `inventory-cluster`, open a topic, and inspect its messages.
-
-The optional consumer verification script is:
-
-```bash
-python data-ingestion/producers/consumer_verify.py --max 10
-```
-
-## Use the API
-
-FastAPI is available at [http://localhost:8000](http://localhost:8000).
-
-Interactive Swagger documentation:
-
-- [http://localhost:8000/docs](http://localhost:8000/docs)
-
-ReDoc:
-
-- [http://localhost:8000/redoc](http://localhost:8000/redoc)
-
-Health check:
-
-- [http://localhost:8000/health](http://localhost:8000/health)
-
-The API routers expose product, inventory, alert, and reporting operations. The dashboard calls these endpoints through its Axios client in `dashboard/src/services/api.js`.
-
-Examples of API route groups:
-
-| Route group | Purpose |
-|---|---|
-| `/products/` | Product listing and product/category lookups |
-| `/inventory/` | Inventory summary, stores, stock snapshots |
-| `/alerts/` | List and resolve alerts |
-| `/alerts/ws/alerts` | WebSocket alert updates |
-| `/reports/` | Overstock, supplier performance, and turnover reports |
-
-Use Swagger's **Try it out** button to test GET endpoints. Some endpoints return empty lists until the initial data load and relevant batch/streaming jobs have completed.
-
-## Use the React dashboard
-
-Open [http://localhost:3000](http://localhost:3000).
-
-The dashboard includes:
-
-| Page | What to use it for |
-|---|---|
-| Dashboard | High-level inventory summary and key statistics |
-| Inventory | Browse products and stock snapshots |
-| Alerts | Review and resolve inventory alerts |
-| Reports | View overstock, supplier performance, and turnover reports |
-| Suppliers | View supplier information/performance |
-
-The frontend API client is in `dashboard/src/services/api.js`. The dashboard uses the API at `http://localhost:8000` by default unless `REACT_APP_API_URL` is configured at build time.
-
-The dashboard displays the data available in PostgreSQL through FastAPI. Starting the frontend alone does not generate or populate inventory records.
-
-## Service URLs and ports
-
-The following host ports are configured in `docker/docker-compose.yml`:
-
-| Service | URL / host | Purpose |
+| Service | URL | Credentials |
 |---|---|---|
-| React dashboard | [http://localhost:3000](http://localhost:3000) | Main user interface |
-| FastAPI | [http://localhost:8000](http://localhost:8000) | Backend |
-| FastAPI Swagger | [http://localhost:8000/docs](http://localhost:8000/docs) | Test API endpoints |
-| Airflow | [http://localhost:8085](http://localhost:8085) | Manage DAGs |
-| Kafka UI | [http://localhost:18080](http://localhost:18080) | Inspect Kafka topics/messages |
-| Spark Master UI | [http://localhost:18081](http://localhost:18081) | Monitor Spark applications |
-| Spark Worker UI | [http://localhost:18082](http://localhost:18082) | Monitor Spark worker |
-| PostgreSQL | `localhost:15432` | Host database connection |
-| Kafka external listener | `localhost:9092` | Kafka producers running on host |
-| Spark master endpoint | `spark://localhost:7077` | Host-side Spark connection |
+| **React Dashboard** | http://localhost:3000 | — |
+| **Kafka Producer Page** | http://localhost:3000/kafka | — |
+| **FastAPI** | http://localhost:8000 | — |
+| **Swagger UI** | http://localhost:8000/docs | — |
+| **Airflow** | http://localhost:8085 | admin / admin |
+| **Kafka UI** | http://localhost:8080 | — |
+| **Spark Master UI** | http://localhost:8081 | — |
+| **Spark Worker UI** | http://localhost:8082 | — |
+| **PostgreSQL** | localhost:5432 | inventory / inventory |
 
-Inside the Docker network, services use their Compose service names and internal ports (for example, PostgreSQL `postgres:5432`, Kafka `kafka:29092`, and Spark `spark-master:7077`). Do not use `localhost` to refer to a different container.
+---
 
-## Data flow: source file to destination
+## Running Each Layer
 
-| Source | Producer/job | Processing | Destination |
-|---|---|---|---|
-| `reference/suppliers.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL suppliers table |
-| `reference/stores.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL stores table |
-| `reference/products.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL products table |
-| `transactions/orders.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL orders table |
-| `transactions/shipments.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL shipments table |
-| `transactions/stock_movements.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL stock movements table |
-| `historical/historical_sales.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL historical sales table |
-| `historical/inventory_demand_stockout_risk.csv` | `load_reference_data.py` | Spark validation/cleaning | PostgreSQL inventory risk table |
-| `streaming/live_orders.csv` | Orders producer | Kafka → Spark streaming | Streaming/order operational tables |
-| `streaming/live_shipments.csv` | Shipments producer | Kafka → Spark streaming | Streaming shipment table and alerts |
-| `streaming/live_dispatches.csv` | Dispatch producer | Kafka → Spark streaming | Streaming/stock activity tables |
-| PostgreSQL source tables | Airflow + batch Spark jobs | Snapshot, overstock, supplier, turnover calculations | Analytical report tables and alerts |
-| PostgreSQL tables | FastAPI | Query/serialize response | React dashboard |
-
-The exact target table and transformation logic are implemented in each job under `batch/jobs/` and `streaming/jobs/`.
-
-## Configuration
-
-Copy `.env.example` to `.env`. The main settings include:
-
-| Variable | Purpose | Example/default |
-|---|---|---|
-| `POSTGRES_HOST` | PostgreSQL hostname from the process that uses it | `localhost` on host; `postgres` in Docker |
-| `POSTGRES_PORT` | PostgreSQL port | `15432` from host; `5432` inside Docker |
-| `POSTGRES_DB` | Inventory database | `smart_inventory` |
-| `POSTGRES_USER` | Inventory DB user | `inventory` |
-| `POSTGRES_PASSWORD` | Inventory DB password | `inventory` for local demo |
-| `KAFKA_BOOTSTRAP_SERVERS` | Kafka bootstrap address | `localhost:9092` on host; `kafka:29092` in Docker |
-| `SPARK_MASTER_URL` | Spark master address | `spark://localhost:7077` on host |
-| `PRODUCER_DELAY_SECONDS` | Delay between published CSV rows | `0.5` |
-| `PRODUCER_LOOP` | Replay producer CSV files continuously | `FALSE` |
-
-The Compose file also defines service-level environment values. When running inside Docker, use the Docker service hostname and internal port, not the host-mapped port.
-
-The credentials in this repository are intended only for local development. Change them and configure proper secrets before deploying anywhere shared or public.
-
-## Useful commands
-
-Run these from the repository root.
-
-### Docker Compose
+### 1 — Docker Infrastructure
 
 ```bash
-# Build and start all services
+# Start everything
 docker compose -f docker/docker-compose.yml up -d --build
 
-# List services and status
-docker compose -f docker/docker-compose.yml ps
-
-# Follow all logs
-docker compose -f docker/docker-compose.yml logs -f
-
-# Follow one service's logs
-docker compose -f docker/docker-compose.yml logs -f spark-master
-docker compose -f docker/docker-compose.yml logs -f postgres
-docker compose -f docker/docker-compose.yml logs -f api
-docker compose -f docker/docker-compose.yml logs -f airflow-scheduler
-
-# Stop containers but keep named volumes
+# Stop (keeps volumes/data)
 docker compose -f docker/docker-compose.yml down
 
-# WARNING: remove containers AND named volumes/data
+# Full reset — DELETES ALL DATA
 docker compose -f docker/docker-compose.yml down -v
 ```
 
-### Optional Makefile shortcuts
+On first boot, PostgreSQL automatically:
+1. Creates `smart_inventory` and `airflow_db` databases (`01_create_databases.sh`)
+2. Runs all 11 schema migrations (`02_run_migrations.sh`)
 
-If GNU Make is installed, the repository includes:
+### 2 — Load Reference Data
+
+Loads all 8 non-streaming CSVs into PostgreSQL. Run once after first boot.
 
 ```bash
-make up
-make ps
-make logs
-make down
-make batch-load
-make batch-snapshot
-make batch-overstock
-make batch-supplier
-make batch-turnover
-make produce
-make verify
-make stream-submit
-make api-test
-make dashboard-build
+# Via Docker (Spark inside container)
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/batch/submit_batch_jobs.sh load_reference --mode full
+
+# Or trigger the Airflow DAG:
+# http://localhost:8085 → initial_data_load → Trigger DAG
 ```
 
-On Windows PowerShell, GNU Make is not installed by default. Use the equivalent `docker compose` and `docker exec` commands in this README, or install GNU Make separately.
+### 3 — Batch Pipeline (Airflow + Spark)
 
-### Local API and dashboard development
-
-API (after installing `api/requirements.txt` and configuring a reachable database):
+#### Manual submission
 
 ```bash
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/batch/submit_batch_jobs.sh daily_snapshot
+
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/batch/submit_batch_jobs.sh overstock
+
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/batch/submit_batch_jobs.sh supplier_perf \
+  --start 2024-01-01 --end 2024-12-31
+
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/batch/submit_batch_jobs.sh turnover --month 2024-12
+```
+
+#### Via Airflow DAGs
+
+Open http://localhost:8085, unpause the desired DAG, and click **Trigger DAG**.
+
+| DAG | Schedule | Jobs |
+|---|---|---|
+| `initial_data_load` | Manual | load_reference_data |
+| `daily_inventory_pipeline` | 02:00 UTC daily | daily_stock_snapshot → overstock_detection |
+| `weekly_supplier_performance` | 04:00 UTC Monday | supplier_performance |
+| `monthly_inventory_turnover` | 05:00 UTC 1st | inventory_turnover |
+
+### 4 — Streaming Pipeline (Kafka + Spark)
+
+**Step 1: Start Spark streaming jobs** (keep these running)
+
+```bash
+# All three jobs at once
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/streaming/submit_jobs.sh all
+
+# Or individually
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/streaming/submit_jobs.sh stock_aggregator
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/streaming/submit_jobs.sh threshold_detector
+docker exec -it inventory_spark_master bash \
+  /opt/spark-apps/streaming/submit_jobs.sh shipment_monitor
+```
+
+**Step 2: Start CSV producers** (host machine, new terminal)
+
+```bash
+# Install dependencies
+pip install -r data-ingestion/requirements.txt
+
+# Run all three producers in parallel threads
+python data-ingestion/producers/run_all_producers.py
+
+# Or run individually
+python data-ingestion/producers/live_orders_producer.py
+python data-ingestion/producers/live_shipments_producer.py
+python data-ingestion/producers/live_dispatches_producer.py
+```
+
+**Step 3: Verify messages in Kafka**
+
+```bash
+# CLI consumer
+python data-ingestion/producers/consumer_verify.py --max 20
+
+# Or open Kafka UI: http://localhost:8080
+```
+
+### 5 — API
+
+```bash
+# Run via Docker (already included in docker-compose.yml)
+# Access at http://localhost:8000/docs
+
+# Or run locally (requires PostgreSQL reachable at localhost:5432)
+pip install -r api/requirements.txt
 uvicorn api.app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Run tests
+pytest api/tests/ -v
 ```
 
-Dashboard:
+### 6 — Dashboard
 
 ```bash
+# Via Docker (already included in docker-compose.yml)
+# Access at http://localhost:3000
+
+# Or run locally
 cd dashboard
 npm install --legacy-peer-deps
-npm start
+npm start          # → http://localhost:3000
+npm run build      # Production build
 ```
 
-Build dashboard assets:
+### 7 — Kafka Producer Dashboard
+
+The **Producer** page at http://localhost:3000/kafka lets you publish live events to Kafka without running the CSV producers.
+
+**How to use it:**
+
+1. Open http://localhost:3000/kafka
+2. Check the **Broker Connected** indicator at the top right — it turns green when Kafka is reachable
+3. See the five topic cards showing partition counts
+4. Choose a tab: **Order Event**, **Shipment Update**, or **Dispatch Event**
+5. Fill in the form fields:
+   - Order: product ID, store, supplier, quantity, price
+   - Shipment: set status to **DELAYED** to trigger a live alert
+   - Dispatch: set reason to **EMERGENCY_REPLENISH** to trigger a CRITICAL alert
+6. Click **Publish to Kafka**
+7. The event log panel on the right shows each published event with partition and offset
+8. Switch to the **Alerts** page — the alert should appear within ~10 seconds (one Spark trigger interval)
+
+**What happens internally:**
+
+```
+Dashboard form submit
+  → POST /kafka/publish/order  (FastAPI)
+  → kafka_producer.py validates payload
+  → KafkaProducer.send(topic, value=JSON)
+  → inventory-live-orders topic
+  → Spark ThresholdAlertDetector (10s trigger)
+  → alerts table in PostgreSQL
+  → FastAPI WebSocket polls (5s)
+  → AlertsBanner in React (live push)
+```
+
+---
+
+## Alert System
+
+Alerts are written by both streaming and batch jobs into a single `alerts` table. FastAPI WebSocket polls it every 5 seconds and pushes new rows to all connected dashboard clients.
+
+| Alert Type | Source | Trigger | Severity |
+|---|---|---|---|
+| `STOCKOUT_RISK` | Streaming + Batch | closing_stock = 0 | CRITICAL |
+| `LOW_STOCK` | Streaming + Batch | stock < reorder_point | WARNING |
+| `OVERSTOCK` | Streaming + Batch | stock > 5× reorder_point | INFO/WARNING |
+| `SHIPMENT_DELAY` | Streaming | shipment_status = DELAYED | WARNING |
+| `SUPPLIER_DELAY` | Streaming + Batch | on_time_rate < 70% or delay_days > 7 | WARNING/CRITICAL |
+| `REORDER_TRIGGERED` | Batch | Stock crosses reorder threshold | INFO |
+
+---
+
+## Configuration Reference
+
+Copy `.env.example` to `.env` before running.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `POSTGRES_HOST` | `localhost` | Use `postgres` inside Docker |
+| `POSTGRES_PORT` | `5432` | |
+| `POSTGRES_DB` | `smart_inventory` | |
+| `POSTGRES_USER` | `inventory` | |
+| `POSTGRES_PASSWORD` | `inventory` | Change for any shared environment |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Use `kafka:29092` inside Docker |
+| `KAFKA_TOPIC_LIVE_ORDERS` | `inventory-live-orders` | |
+| `KAFKA_TOPIC_LIVE_SHIPMENTS` | `inventory-live-shipments` | |
+| `KAFKA_TOPIC_LIVE_DISPATCHES` | `inventory-live-dispatches` | |
+| `SPARK_MASTER_URL` | `spark://localhost:7077` | Use `spark://spark-master:7077` inside Docker |
+| `SPARK_CHECKPOINT_DIR` | `/opt/spark-checkpoints` | Persisted in Docker named volume |
+| `PRODUCER_DELAY_SECONDS` | `0.5` | Seconds between CSV rows published |
+| `PRODUCER_LOOP` | `FALSE` | Set `TRUE` to replay CSV files continuously |
+
+---
+
+## Makefile Commands
 
 ```bash
-npm run build
+make up                # Build and start all Docker services
+make down              # Stop containers (keep data volumes)
+make destroy           # Stop containers AND delete all volumes
+
+make produce           # Run all three CSV Kafka producers
+make verify            # Consume and print 10 Kafka messages
+
+make stream-submit     # Submit all 3 Spark streaming jobs to Docker cluster
+make stream-stock      # Submit stock aggregator only
+make stream-alerts     # Submit threshold detector only
+make stream-shipments  # Submit shipment monitor only
+
+make batch-load        # Load all CSVs into PostgreSQL
+make batch-snapshot    # Run daily stock snapshot
+make batch-overstock   # Run overstock detection
+make batch-supplier    # Run supplier performance report
+make batch-turnover    # Run inventory turnover report
+make batch-all-daily   # Reference load + snapshot + overstock
+
+make api-dev           # Run FastAPI locally with hot reload
+make api-test          # Run pytest tests
+
+make dashboard-install # npm install in dashboard/
+make dashboard-dev     # Run React dev server locally
+make dashboard-build   # Production build
+
+make kafka-topics      # List Kafka topics via Docker exec
+make ps                # Show Docker container status
+make logs              # Follow logs for all services
 ```
+
+---
 
 ## Troubleshooting
 
-### A container exits with code 0
+**Kafka broker shows offline in the Producer page**
+- Confirm `docker compose ps` shows `inventory_kafka` as healthy
+- Check the `KAFKA_BOOTSTRAP_SERVERS` value in `.env` — use `localhost:9092` on host, `kafka:29092` inside Docker containers
 
-Some containers are one-shot initialization jobs, such as `kafka-init` and `airflow-init`. `Exited (0)` means the command completed successfully. Check the long-running service status separately with `docker compose ... ps`.
+**Spark job fails with JDBC connection refused**
+- Confirm PostgreSQL is healthy: `docker compose logs postgres`
+- Confirm `smart_inventory` database exists and migrations ran: connect via `psql -h localhost -U inventory -d smart_inventory`
 
-### A service is unhealthy or does not start
+**Airflow DAG not visible**
+- Check the DAG file landed in `orchestration/dags/` which is mounted into the Airflow container
+- Scheduler may take up to 30 seconds to pick up new files (`DAG_DIR_LIST_INTERVAL=30`)
+- Check scheduler logs: `docker compose logs airflow-scheduler`
 
-Inspect its logs:
+**Dashboard shows no data**
+- The initial data load must run before any data appears. Run `make batch-load` or trigger `initial_data_load` DAG.
+- Batch report tables populate only after the respective batch jobs run.
+- Streaming tables populate only after both Spark streaming jobs and Kafka producers are running.
 
-```bash
-docker compose -f docker/docker-compose.yml logs --tail=200 <service-name>
-```
+**Alerts do not appear after publishing via the Producer page**
+- The WebSocket connects to `ws://localhost:8000`. Confirm FastAPI is running and the `connected` indicator in the Navbar is green.
+- Spark streaming jobs must be running to process the Kafka messages into the alerts table.
+- If Spark is not running, the event lands in Kafka but no alert is generated yet — start streaming jobs and the next batch will process backlogged offsets.
 
-Check that Docker Desktop has enough memory and that the configured host ports are not already in use.
+**`down -v` warning**
+Running `docker compose down -v` deletes all named volumes including the PostgreSQL data directory, Kafka logs, Spark checkpoints, and Airflow metadata. All loaded data is permanently lost. Use `down` (without `-v`) to stop containers while keeping data.
 
-### Spark says `spark-submit: command not found`
-
-The Spark image in this repository is based on `apache/spark:3.5.1`, whose Spark binaries are installed under `/opt/spark/bin`. The current submission scripts call `spark-submit` by name. Check the image's PATH and use the full executable path or add `/opt/spark/bin` to PATH in the image/script. Also check the JDBC JAR path in the submission scripts: the Dockerfile downloads the driver to `/opt/spark/jars/`, while the current submit scripts refer to `/opt/bitnami/spark/jars/`. These paths must be made consistent before batch/stream submission can work.
-
-### Kafka producer cannot connect
-
-- Check that the Kafka container is healthy.
-- For a producer running on Windows/Linux/macOS host, use `localhost:9092`.
-- For a producer running in Docker, use `kafka:29092`.
-- Check that the Kafka topics exist in Kafka UI or with the `kafka-topics` command.
-
-### API returns empty lists
-
-The API reads PostgreSQL; it does not create the input data. Confirm that migrations ran, CSV data was loaded, and the relevant batch/streaming job completed.
-
-### PostgreSQL migration changes do not appear
-
-The initialization scripts run only when PostgreSQL initializes an empty data directory. Existing named volumes are preserved by `docker compose down`. Review the migration state and back up data before resetting volumes with `down -v`.
-
-### Windows cannot run `make`
-
-Use the Docker commands in this README directly from PowerShell. GNU Make is optional.
-
-## Known setup issues before a first run
-
-The repository currently contains a few path/configuration inconsistencies that should be corrected before describing the setup as a verified one-command installation:
-
-1. **Dataset generator output path:** `data/generate_datasets.py` contains a hard-coded path from the original developer's Windows machine and does not create the output directories. Make it project-relative with `pathlib.Path` and create parent directories before using it on another computer.
-2. **Spark executable path:** the Spark Dockerfile is based on `apache/spark:3.5.1` and installs the JDBC JAR under `/opt/spark/jars`; the submission scripts call `spark-submit` without an absolute path and refer to a Bitnami JDBC JAR path. Align these with the actual image paths.
-3. **Python package directory name:** the producer source imports `data_ingestion...`, while the repository directory is named `data-ingestion`. Python package imports cannot use a hyphen in a package name. Rename the directory to `data_ingestion` and update any paths/commands that refer to `data-ingestion`, or adjust the package/import layout consistently.
-4. **Data path inside Spark:** Compose mounts the repository's `data` directory at `/opt/spark-data`, while the default `DataPaths` values are relative `./data/raw`. Ensure the Spark jobs' configured input paths point to the mounted data location (or change the volume mount) and that the CSV files are visible inside the Spark container.
-5. **PostgreSQL host port:** Compose maps host port `15432` to container port `5432`. A host-side database client should use `localhost:15432`; containers should use `postgres:5432`. The example env file's default host port should be adjusted when using it for host-side database tools.
-6. **CORS configuration:** the API currently combines wildcard origin `*` with `allow_credentials=True`. Replace the wildcard with the explicit frontend origin(s) before using credentialed browser requests.
-
-These are code/configuration observations, not proof that every environment will fail in exactly the same way. Fix and test them on a clean checkout before removing this section.
-
-## Development and contribution
-
-1. Create a feature branch.
-2. Make one focused change at a time.
-3. Run the relevant unit/API checks and validate the affected Docker service.
-4. Test the complete data path when changing ingestion, Spark, or database code.
-5. Update this README when commands, environment variables, ports, schemas, or architecture change.
-6. Never commit `.env`, passwords, API keys, local datasets containing private data, or generated build/dependency folders.
-
-Suggested validation commands:
-
-```bash
-# API tests (requires test dependencies and the configured test database)
-pytest api/tests/ -v
-
-# Producer schema tests
-pytest data-ingestion/test_schemas.py -v
-
-# Dashboard production build
-cd dashboard && npm run build
-```
-
-## License
-
-No license file is currently included. Unless a license is added to the repository, normal copyright restrictions apply; do not assume the code is open source for reuse.

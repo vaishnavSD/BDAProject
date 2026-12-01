@@ -1,18 +1,15 @@
 # =============================================================================
-# Smart Inventory Management System — Full Stack Docker Compose
-# Services: Zookeeper, Kafka, Kafka-UI, PostgreSQL, Spark, Airflow, FastAPI
+# Smart Inventory Management System — Docker Compose
 #
-# Usage:
-#   First run  : docker-compose up -d --build
-#   Normal run : docker-compose up -d
-#   Teardown   : docker-compose down -v
-#   Logs       : docker-compose logs -f <service>
+# FIRST RUN:
+#   docker compose up -d --build
 #
-# Network: all services share the internal bridge network "inventory_net"
-# Volumes: named volumes for data persistence across container restarts
+# NORMAL RESTART (keeps data):
+#   docker compose restart
+#
+# FULL RESET (wipes all data — fixes Kafka cluster-ID conflicts):
+#   docker compose down -v && docker compose up -d --build
 # =============================================================================
-
-version: "3.9"
 
 x-airflow-common: &airflow-common
   build:
@@ -27,26 +24,21 @@ x-airflow-common: &airflow-common
     AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
     AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
     AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 30
-    # Spark connection for SparkSubmitOperator
     AIRFLOW_CONN_SPARK_DEFAULT: "spark://spark-master:7077"
-    # Inventory DB connection for PostgresOperator / hooks
     AIRFLOW_CONN_INVENTORY_DB: "postgresql://inventory:inventory@postgres:5432/smart_inventory"
   volumes:
     - ../orchestration/dags:/opt/airflow/dags
     - ../orchestration/plugins:/opt/airflow/plugins
     - ../batch:/opt/airflow/batch
     - airflow_logs:/opt/airflow/logs
-  depends_on:
-    postgres:
-      condition: service_healthy
   networks:
     - inventory_net
 
 services:
 
-  # ─────────────────────────────────────────────────────────────
-  # ZOOKEEPER — Kafka cluster coordinator
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # ZOOKEEPER
+  # ---------------------------------------------------------------------------
   zookeeper:
     image: confluentinc/cp-zookeeper:7.6.0
     container_name: inventory_zookeeper
@@ -55,20 +47,28 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
       ZOOKEEPER_SYNC_LIMIT: 2
+      ZOOKEEPER_AUTOPURGE_SNAP_RETAIN_COUNT: 3
+      ZOOKEEPER_AUTOPURGE_PURGE_INTERVAL: 24
     volumes:
       - zookeeper_data:/var/lib/zookeeper/data
       - zookeeper_log:/var/lib/zookeeper/log
     healthcheck:
-      test: ["CMD", "bash", "-c", "echo srvr | nc localhost 2181 | grep -q Mode"]
+      # srvr is more reliable than ruok — confirms ZK is fully serving
+      test: ["CMD-SHELL", "echo srvr | nc -w 3 localhost 2181 | grep -q 'Mode:'"]
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # KAFKA BROKER — central event streaming backbone
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # KAFKA
+  # Fix for NodeExistsException / InconsistentClusterIdException:
+  #   Always do "docker compose down -v" before "up" to wipe stale ZK + Kafka
+  #   volumes together. Never wipe only one of the two.
+  # ---------------------------------------------------------------------------
   kafka:
     image: confluentinc/cp-kafka:7.6.0
     container_name: inventory_kafka
@@ -77,38 +77,42 @@ services:
       zookeeper:
         condition: service_healthy
     ports:
-      - "9092:9092"       # accessible from host (for producers run outside Docker)
-      - "9101:9101"       # JMX metrics
+      - "9092:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
-      # PLAINTEXT_HOST: for external clients (host machine)
-      # PLAINTEXT:      for internal Docker network clients
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_ZOOKEEPER_SESSION_TIMEOUT_MS: 18000
+      KAFKA_ZOOKEEPER_CONNECTION_TIMEOUT_MS: 15000
+      # Two listeners:
+      #   PLAINTEXT     → Docker-internal  (containers use kafka:29092)
+      #   PLAINTEXT_HOST→ host machine     (producers use localhost:9092)
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # topics created explicitly by init service
-      KAFKA_LOG_RETENTION_HOURS: 168             # 7-day retention
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 100
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168
       KAFKA_LOG_SEGMENT_BYTES: 1073741824
-      KAFKA_JMX_PORT: 9101
-      KAFKA_JMX_HOSTNAME: localhost
+      KAFKA_NUM_PARTITIONS: 1
     volumes:
       - kafka_data:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
       interval: 15s
-      timeout: 10s
-      retries: 10
+      timeout: 15s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # KAFKA INIT — creates all required topics on first boot
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # KAFKA TOPIC INIT  (runs once, exits 0)
+  # ---------------------------------------------------------------------------
   kafka-init:
     image: confluentinc/cp-kafka:7.6.0
     container_name: inventory_kafka_init
@@ -116,25 +120,24 @@ services:
       kafka:
         condition: service_healthy
     entrypoint: ["/bin/bash", "-c"]
-    command: |
-      "
-      echo 'Waiting for Kafka to be fully ready...'
-      sleep 5
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-live-orders     --partitions 3 --replication-factor 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-live-shipments  --partitions 3 --replication-factor 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-live-dispatches --partitions 3 --replication-factor 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-alerts          --partitions 1 --replication-factor 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-dlq             --partitions 1 --replication-factor 1
-      echo 'Topics created:'
-      kafka-topics --bootstrap-server kafka:29092 --list
-      "
+    command:
+      - |
+        echo 'Creating topics...'
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-live-orders     --partitions 3 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-live-shipments  --partitions 3 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-live-dispatches --partitions 3 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-alerts          --partitions 1 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic inventory-dlq             --partitions 1 --replication-factor 1
+        echo '--- Topic list ---'
+        kafka-topics --bootstrap-server kafka:29092 --list
+        echo 'Done.'
+    restart: "no"
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # KAFKA UI — browser-based Kafka cluster management
-  # Access: http://localhost:8080
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # KAFKA UI  —  http://localhost:8080
+  # ---------------------------------------------------------------------------
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
     container_name: inventory_kafka_ui
@@ -142,44 +145,44 @@ services:
       kafka:
         condition: service_healthy
     ports:
-      - "18080:8080"
+      - "8080:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: inventory-cluster
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
       KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # POSTGRESQL — single source of truth for all structured data
-  # Access: localhost:5432
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # POSTGRESQL  —  localhost:5432
+  # ---------------------------------------------------------------------------
   postgres:
     image: postgres:15-alpine
     container_name: inventory_postgres
     hostname: postgres
     ports:
-      - "15432:5432"
+      - "5432:5432"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_MULTIPLE_DATABASES: smart_inventory,airflow_db
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./postgres-init:/docker-entrypoint-initdb.d   # init scripts
-      - ../database/migrations:/migrations             # SQL migrations (mounted read-only)
+      - ./postgres-init:/docker-entrypoint-initdb.d
+      - ../database/migrations:/migrations:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 10s
       timeout: 5s
       retries: 10
+      start_period: 20s
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # SPARK MASTER — cluster manager
-  # Web UI: http://localhost:8081
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # SPARK MASTER  —  http://localhost:8081
+  # ---------------------------------------------------------------------------
   spark-master:
     build:
       context: ./spark
@@ -197,17 +200,17 @@ services:
       POSTGRES_DB: smart_inventory
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_CHECKPOINT_DIR: /opt/spark-checkpoints
       RAW_DATA_BASE: /opt/spark-data/raw
       REFERENCE_DATA_PATH: /opt/spark-data/raw/reference
       TRANSACTION_DATA_PATH: /opt/spark-data/raw/transactions
       HISTORICAL_DATA_PATH: /opt/spark-data/raw/historical
       STREAMING_DATA_PATH: /opt/spark-data/raw/streaming
-      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      SPARK_MASTER_URL: spark://spark-master:7077
-      SPARK_CHECKPOINT_DIR: /opt/spark-checkpoints
     ports:
-      - "18081:8081"   # Spark Master Web UI
-      - "7077:7077"   # Spark Master submit port
+      - "8081:8081"
+      - "7077:7077"
     volumes:
       - ../batch:/opt/spark-apps/batch
       - ../streaming:/opt/spark-apps/streaming
@@ -215,13 +218,13 @@ services:
       - ../data:/opt/spark-data
       - ../.env:/opt/spark-apps/.env
       - spark_checkpoints:/opt/spark-checkpoints
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # SPARK WORKER — execution node
-  # Web UI: http://localhost:8082
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # SPARK WORKER  —  http://localhost:8082
+  # ---------------------------------------------------------------------------
   spark-worker:
     build:
       context: ./spark
@@ -242,15 +245,10 @@ services:
       POSTGRES_DB: smart_inventory
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
-      RAW_DATA_BASE: /opt/spark-data/raw
-      REFERENCE_DATA_PATH: /opt/spark-data/raw/reference
-      TRANSACTION_DATA_PATH: /opt/spark-data/raw/transactions
-      HISTORICAL_DATA_PATH: /opt/spark-data/raw/historical
-      STREAMING_DATA_PATH: /opt/spark-data/raw/streaming
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       SPARK_CHECKPOINT_DIR: /opt/spark-checkpoints
     ports:
-      - "18082:8082"   # Spark Worker Web UI
+      - "8082:8082"
     volumes:
       - ../batch:/opt/spark-apps/batch
       - ../streaming:/opt/spark-apps/streaming
@@ -258,13 +256,35 @@ services:
       - ../data:/opt/spark-data
       - ../.env:/opt/spark-apps/.env
       - spark_checkpoints:/opt/spark-checkpoints
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # AIRFLOW WEBSERVER — DAG management UI
-  # Access: http://localhost:8085  (admin / admin)
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # AIRFLOW INIT  (runs once, exits 0)
+  # ---------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: inventory_airflow_init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username admin --password admin \
+          --firstname Admin --lastname User \
+          --role Admin \
+          --email admin@smartinventory.local || true
+        echo "Airflow init done."
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # AIRFLOW WEBSERVER  —  http://localhost:8085  (admin/admin)
+  # ---------------------------------------------------------------------------
   airflow-webserver:
     <<: *airflow-common
     container_name: inventory_airflow_webserver
@@ -281,10 +301,12 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+      start_period: 60s
+    restart: unless-stopped
 
-  # ─────────────────────────────────────────────────────────────
-  # AIRFLOW SCHEDULER — executes DAGs on schedule
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # AIRFLOW SCHEDULER
+  # ---------------------------------------------------------------------------
   airflow-scheduler:
     <<: *airflow-common
     container_name: inventory_airflow_scheduler
@@ -299,12 +321,12 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+      start_period: 60s
+    restart: unless-stopped
 
-  # ─────────────────────────────────────────────────────────────
-  # FASTAPI — REST + WebSocket API server
-  # Access: http://localhost:8000
-  # Docs:   http://localhost:8000/docs
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # FASTAPI  —  http://localhost:8000  |  docs: /docs
+  # ---------------------------------------------------------------------------
   api:
     build:
       context: ..
@@ -322,20 +344,24 @@ services:
       POSTGRES_DB: smart_inventory
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
+      # Kafka is optional for the API — missing broker won't crash FastAPI
+      # (init_kafka_producer handles NoBrokersAvailable gracefully)
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
     volumes:
       - ../api:/app/api
-    networks:
-      - inventory_net
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 15s
       timeout: 5s
       retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # REACT DASHBOARD — served via nginx
-  # Access: http://localhost:3000
-  # ─────────────────────────────────────────────────────────────
+  # ---------------------------------------------------------------------------
+  # REACT DASHBOARD  —  http://localhost:3000
+  # ---------------------------------------------------------------------------
   dashboard:
     build:
       context: ../dashboard
@@ -345,33 +371,13 @@ services:
       - api
     ports:
       - "3000:80"
+    restart: unless-stopped
     networks:
       - inventory_net
 
-  # ─────────────────────────────────────────────────────────────
-  # AIRFLOW INIT — creates DB tables and admin user (runs once)
-  # ─────────────────────────────────────────────────────────────
-  airflow-init:
-    <<: *airflow-common
-    container_name: inventory_airflow_init
-    entrypoint: /bin/bash
-    command:
-      - -c
-      - |
-        airflow db init
-        airflow users create \
-          --username admin \
-          --password admin \
-          --firstname Admin \
-          --lastname User \
-          --role Admin \
-          --email admin@smartinventory.local
-        echo "Airflow initialised."
-    restart: on-failure
-
-# ─────────────────────────────────────────────────────────────
+# -----------------------------------------------------------------------------
 # NAMED VOLUMES
-# ─────────────────────────────────────────────────────────────
+# -----------------------------------------------------------------------------
 volumes:
   zookeeper_data:
   zookeeper_log:
@@ -380,9 +386,9 @@ volumes:
   airflow_logs:
   spark_checkpoints:
 
-# ─────────────────────────────────────────────────────────────
+# -----------------------------------------------------------------------------
 # NETWORK
-# ─────────────────────────────────────────────────────────────
+# -----------------------------------------------------------------------------
 networks:
   inventory_net:
     driver: bridge
